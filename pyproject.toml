@@ -1,14 +1,22 @@
 [project]
 name = "funraise_mcp"
 dynamic = ["version"]
-description = "MCP server for the Funraise API"
+description = "MCP server for the Funraise nonprofit fundraising API"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "Sanjibani Choudhury", email = "schoudhury1991@gmail.com" },
 ]
-keywords = ["mcp", "model-context-protocol", "funraise_mcp"]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "funraise",
+    "nonprofit",
+    "fundraising",
+    "donor-management",
+    "crm",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -27,14 +35,13 @@ classifiers = [
 dependencies = [
     "mcp[cli]>=1.0.0",
     "httpx>=0.27.0",
-    "pydantic>=2.5.0",
     "structlog>=24.1.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/sanjibani/funraise_mcp"
-Issues = "https://github.com/sanjibani/funraise_mcp/issues"
-Changelog = "https://github.com/sanjibani/funraise_mcp/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/sanjibani/funraise-mcp"
+Issues = "https://github.com/sanjibani/funraise-mcp/issues"
+Changelog = "https://github.com/sanjibani/funraise-mcp/blob/main/CHANGELOG.md"
 "Other MCPs" = "https://github.com/sanjibani?q=-mcp"
 "Custom MCP engagements" = "https://sanjibani.github.io/mcp-services/"
 

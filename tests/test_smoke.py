@@ -1,10 +1,11 @@
-"""Smoke tests for funraise_mcp — no live API calls required.
+"""Smoke tests for funraise_mcp - no live API calls required.
 
 Built with ``respx`` (industry-standard httpx mocking) + ``pytest-asyncio``.
 The pattern: each test sets up respx routes that intercept the actual
 ``httpx.AsyncClient``, then calls client methods and asserts on the request
 shape (URL, headers, params) and the parsed response.
 """
+
 from __future__ import annotations
 
 import json
@@ -15,8 +16,9 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp.server.fastmcp.exceptions import ToolError
-from hypothesis import given, settings, strategies as st
 
 from funraise_mcp import (
     FunraiseAPIError,
@@ -29,7 +31,6 @@ from funraise_mcp import (
 from funraise_mcp import server as _funraise_mcp_server
 from funraise_mcp.audit import audit_tool_call
 from funraise_mcp.server import _format_error, _json
-
 
 # --- Fixtures --------------------------------------------------------------
 
@@ -51,10 +52,14 @@ async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FunraiseClien
 # --- Client construction --------------------------------------------------
 
 
-def test_client_missing_credentials_raises() -> None:
+def test_client_missing_credentials_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Make sure no env var leaks from a previous test.
+    monkeypatch.delenv("FUNRAISE_API_KEY", raising=False)
     with pytest.raises(FunraiseAuthError) as exc_info:
         FunraiseClient()
-    assert "credentials missing" in str(exc_info.value).lower()
+    assert "missing" in str(exc_info.value).lower()
 
 
 def test_client_uses_env_when_no_args(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,45 +83,44 @@ async def test_client_aclose_closes_underlying_httpx_client(
 @pytest.mark.asyncio
 @respx.mock
 async def test_404_raises_not_found(client: FunraiseClient) -> None:
-    respx.get("https://api.example.com/api/v1/things/9999").mock(
-        return_value=httpx.Response(404, json={"message": "no such thing"})
+    respx.get("https://api.funraise.io/api/v2/supporter/9999").mock(
+        return_value=httpx.Response(404, json={"detail": "no such supporter"})
     )
-    # Replace with a real GET method when you add it.
     with pytest.raises(FunraiseNotFoundError) as exc_info:
-        await client._request("GET", "/things/9999")
+        await client.get_supporter("9999")
     assert exc_info.value.http_status == 404
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_429_includes_retry_after(client: FunraiseClient) -> None:
-    respx.get("https://api.example.com/api/v1/").mock(
+    respx.get("https://api.funraise.io/api/v2/supporter").mock(
         return_value=httpx.Response(429, headers={"retry-after": "2.5"}, text="slow")
     )
     with pytest.raises(FunraiseRateLimitError) as exc_info:
-        await client._request("GET", "/")
+        await client.list_supporters()
     assert exc_info.value.retry_after == 2.5
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_500_captures_request_id(client: FunraiseClient) -> None:
-    respx.get("https://api.example.com/api/v1/").mock(
+    respx.get("https://api.funraise.io/api/v2/supporter").mock(
         return_value=httpx.Response(500, headers={"x-request-id": "req-abc"}, text="boom")
     )
     with pytest.raises(FunraiseAPIError) as exc_info:
-        await client._request("GET", "/")
+        await client.list_supporters()
     assert exc_info.value.request_id == "req-abc"
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_connection_error_wrapped(client: FunraiseClient) -> None:
-    respx.get("https://api.example.com/api/v1/").mock(
+    respx.get("https://api.funraise.io/api/v2/supporter").mock(
         side_effect=httpx.ConnectError("DNS failure")
     )
     with pytest.raises(FunraiseConnectionError):
-        await client._request("GET", "/")
+        await client.list_supporters()
 
 
 # --- Retry with exponential backoff ---------------------------------------
@@ -125,29 +129,44 @@ async def test_connection_error_wrapped(client: FunraiseClient) -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_429_is_retried_then_raises(client: FunraiseClient) -> None:
-    route = respx.get("https://api.example.com/api/v1/").mock(
+    route = respx.get("https://api.funraise.io/api/v2/supporter").mock(
         return_value=httpx.Response(429, text="slow")
     )
     client._max_retries = 2
     with pytest.raises(FunraiseRateLimitError):
-        await client._request("GET", "/")
+        await client.list_supporters()
     assert route.call_count == 3  # initial + 2 retries
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_5xx_eventually_succeeds_after_retry(client: FunraiseClient) -> None:
-    route = respx.get("https://api.example.com/api/v1/").mock(
+    route = respx.get("https://api.funraise.io/api/v2/supporter").mock(
         side_effect=[
             httpx.Response(502, text="bad gateway"),
             httpx.Response(503, text="unavailable"),
-            httpx.Response(200, json={"ok": True}),
+            httpx.Response(200, json={"items": [], "total": 0}),
         ]
     )
     client._max_retries = 3
-    result = await client._request("GET", "/")
-    assert result == {"ok": True}
+    result = await client.list_supporters()
+    assert result == {"items": [], "total": 0}
     assert route.call_count == 3
+
+
+# --- Auth header check ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_request_sends_x_api_key_header(client: FunraiseClient) -> None:
+    route = respx.get("https://api.funraise.io/api/v2/supporter").mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+    await client.list_supporters()
+    assert route.call_count == 1
+    assert route.calls[0].request.headers.get("x-api-key") == "test-key"
+    assert route.calls[0].request.headers.get("accept") == "application/json"
 
 
 # --- Property-based test for JSON serialization ---------------------------
@@ -192,17 +211,16 @@ def test_format_error_generic() -> None:
 
 
 def test_error_repr_includes_structured_fields() -> None:
-    err = FunraiseAPIError("boom", http_status=500, error_code="oops", request_id="req-1")
+    err = FunraiseAPIError("boom", http_status=500, request_id="req-1")
     r = repr(err)
     assert "http_status=500" in r
-    assert "error_code='oops'" in r
     assert "request_id='req-1'" in r
 
 
 # --- Security regression: tools must raise (not return string) so FastMCP ---
 # sets isError=true on the response. The Blackwell Systems audit (54 MCPs /
 # 20 bugs, 9/25 default-input crashes) flagged the pattern of returning
-# error messages as plain string content — agents can't distinguish a
+# error messages as plain string content - agents can't distinguish a
 # successful tool call returning an error-shaped string from a real failure,
 # so they may retry indefinitely. FastMCP only sets ``isError: true`` when
 # a tool raises. We verify our tools do NOT regress to that pattern.
@@ -211,17 +229,14 @@ def test_error_repr_includes_structured_fields() -> None:
 @pytest.mark.asyncio
 @respx.mock
 async def test_tool_error_sets_iserror_true() -> None:
-    """FastMCP must wrap the raised exception → sets isError=true over the wire."""
+    """FastMCP must wrap the raised exception -> sets isError=true over the wire."""
     # Set credentials
     os.environ["FUNRAISE_API_KEY"] = "test-key"
 
     # Mock the failing API call
-    respx.get("https://api.example.com/api/v1/").mock(
+    respx.get("https://api.funraise.io/api/v2/supporter").mock(
         return_value=httpx.Response(401, text="")
     )
-
-    from mcp.server.fastmcp.exceptions import ToolError
-    from funraise_mcp import server as _funraise_mcp_server
 
     with pytest.raises(ToolError) as exc_info:
         await _funraise_mcp_server.mcp.call_tool("health_check", {})
@@ -248,7 +263,7 @@ def test_audit_emits_jsonl_on_success(capsys: pytest.CaptureFixture[str]) -> Non
     record = json.loads(line)
     assert record["tool"] == "noop"
     assert record["args"] == {"x": 1}
-    assert record["result_size"] == len("done".encode())
+    assert record["result_size"] == len(b"done")
     assert record["is_error"] is False
     assert record["error_type"] is None
     assert isinstance(record["duration_ms"], int)
@@ -256,9 +271,8 @@ def test_audit_emits_jsonl_on_success(capsys: pytest.CaptureFixture[str]) -> Non
 
 
 def test_audit_records_error_type(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(RuntimeError):
-        with audit_tool_call("boom", {}):
-            raise RuntimeError("kapow")
+    with pytest.raises(RuntimeError), audit_tool_call("boom", {}):
+        raise RuntimeError("kapow")
     err = capsys.readouterr().err
     line = err.strip().splitlines()[-1]
     record = json.loads(line)
@@ -275,3 +289,25 @@ def test_audit_redacts_secret_fields(capsys: pytest.CaptureFixture[str]) -> None
     record = json.loads(line)
     assert record["args"]["username"] == "alice"
     assert record["args"]["password"] == "***REDACTED***"
+
+
+def test_audit_redacts_x_api_key_field(capsys: pytest.CaptureFixture[str]) -> None:
+    """X-Api-Key is a redactable field; verify it never leaks via audit."""
+    with audit_tool_call("ping", {"X-Api-Key": "live-secret-key"}) as audit:
+        audit.set_result("ok")
+    err = capsys.readouterr().err
+    line = err.strip().splitlines()[-1]
+    record = json.loads(line)
+    assert record["args"]["X-Api-Key"] == "***REDACTED***"
+
+
+def test_audit_never_breaks_tool_on_sink_failure(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken sink (read-only directory) must not break the tool call."""
+    # Point audit at a path that can't be opened.
+    monkeypatch.setenv("FUNRAISE_AUDIT_LOG", "/this/path/does/not/exist/audit.jsonl")
+    with audit_tool_call("ok", {}) as audit:
+        audit.set_result("done")
+    # If we got here, the tool was not broken by the sink failure.
